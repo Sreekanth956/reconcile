@@ -6,10 +6,8 @@ public abstract class BaseDaoRecon {
     protected boolean fileOverride;
     protected boolean sendEmail;
 
-    // Every DAO implements this method with the query(s) it wants to run
     protected abstract void execute() throws Exception;
 
-    // Common entry point triggered by any DAO's main() method
     public static void run(BaseDaoRecon daoInstance) throws Exception {
         String propsPath        = System.getProperty("db.props", "src/main/resources/db.properties");
         String outputDir        = System.getProperty("output.dir", "./recon_reports");
@@ -20,12 +18,10 @@ public abstract class BaseDaoRecon {
 
         ReconciliationEngine engine = new ReconciliationEngine(propsPath, outputDir, policyFile);
 
-        // Prepare policies once (fetches from Oracle if fetch.policies=true, else reads policies.txt)
-        engine.preparePolicies(
-                "udrdalpha",
-                "SELECT DISTINCT POLICY_NUMBER FROM ORACLE_SCHEMA.POLICY_MASTER WHERE ROWNUM <= 5000",
-                fetchFromOracle
-        );
+        String discoveryDb  = engine.getConfig("policy.discovery.db", "udrdalpha");
+        String discoverySql = engine.getConfig("policy.discovery.sql", "");
+
+        engine.preparePolicies(discoveryDb, discoverySql, fetchFromOracle);
 
         daoInstance.engine = engine;
         daoInstance.fileOverride = fileOverride;

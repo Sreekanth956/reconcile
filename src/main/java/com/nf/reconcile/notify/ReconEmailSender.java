@@ -1,5 +1,6 @@
 package com.nf.reconcile.notify;
 
+import com.nf.reconcile.core.DynamicConnectionManager;
 import jakarta.mail.*;
 import jakarta.mail.internet.*;
 import java.nio.file.Path;
@@ -9,7 +10,7 @@ import java.util.Properties;
 public class ReconEmailSender {
 
     public static void sendReconReport(
-            Properties configProps,
+            DynamicConnectionManager configManager,
             List<String> recipients,
             String subject,
             String bodyText,
@@ -20,11 +21,11 @@ public class ReconEmailSender {
             return;
         }
 
-        String host = configProps.getProperty("mail.smtp.host", "localhost").trim();
-        String port = configProps.getProperty("mail.smtp.port", "25").trim();
-        String from = configProps.getProperty("mail.from", "recon-bot@company.com").trim();
-        String user = configProps.getProperty("mail.smtp.user", "").trim();
-        String pass = configProps.getProperty("mail.smtp.password", "").trim();
+        String host = configManager.getConfig("mail.smtp.host", "localhost");
+        String port = configManager.getConfig("mail.smtp.port", "25");
+        String from = configManager.getConfig("mail.from", "recon-noreply@company.com");
+        String user = configManager.getConfig("mail.smtp.user", "");
+        String pass = configManager.getConfig("mail.smtp.password", "");
 
         Properties mailProps = new Properties();
         mailProps.put("mail.smtp.host", host);

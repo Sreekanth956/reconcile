@@ -18,17 +18,15 @@ import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 public class ReconciliationEngine {
 
-    // ================= FEATURE FLAGS (TOGGLE / UNCOMMENT FOR FUTURE NEEDS) =================
-    private static final boolean ENABLE_PREFLIGHT_CHECK   = true;  // Validates SQL syntax in <1s before data pull
-    private static final boolean ENABLE_COLUMN_BREAKDOWN  = true;  // Prints per-column mismatch counts on Summary
-    private static final boolean ENABLE_EXCEL_AUTO_FILTER = true;  // Adds Excel filter dropdowns on Sheet1, Sheet2...
-    // =======================================================================================
+    private static final boolean ENABLE_PREFLIGHT_CHECK  = true;
+    private static final boolean ENABLE_COLUMN_BREAKDOWN = true;
 
-    private static final String POLICY_COL = "POLICY_NUMBER";
     private static final int JDBC_FETCH_SIZE = 5000;
     private static final int IN_CLAUSE_CHUNK_SIZE = 999;
     private static final int MAX_ROWS_PER_DIFF_SHEET = 45_000;
@@ -44,19 +42,23 @@ public class ReconciliationEngine {
         this.policyFile = Path.of(policyFilePath);
     }
 
-    /**
-     * Refresh policies.txt from an Oracle query when fetchFromOracle = true,
-     * or verify policies.txt exists when fetchFromOracle = false.
-     */
-    public void preparePolicies(String oracleDbAlias, String discoverySql, boolean fetchFromOracle) throws Exception {
-        if (!fetchFromOracle) {
+    public String getConfig(String key, String defaultValue) {
+        return connManager.getConfig(key, defaultValue);
+    }
+
+    public void preparePolicies(String discoveryDbAlias, String discoverySql, boolean fetchFromDb) throws Exception {
+        if (!fetchFromDb) {
             if (!Files.exists(policyFile)) {
                 throw new IllegalStateException("Policy file not found: " + policyFile.toAbsolutePath());
             }
             return;
         }
+        if (discoverySql == null || discoverySql.isBlank()) {
+            throw new IllegalStateException("fetch.policies=true requires 'policy.discovery.sql' in db.properties or VM options.");
+        }
+
         List<String> policies = new ArrayList<>();
-        try (Connection conn = connManager.getConnection(oracleDbAlias);
+        try (Connection conn = connManager.getConnection(discoveryDbAlias);
              Statement stmt = conn.createStatement();
              ResultSet rs = stmt.executeQuery(discoverySql)) {
             stmt.setFetchSize(JDBC_FETCH_SIZE);
@@ -71,9 +73,6 @@ public class ReconciliationEngine {
         System.out.println("Fetched & saved " + policies.size() + " policies to " + policyFile);
     }
 
-    /**
-     * Core common method called by every DAO class
-     */
     public Path reconcile(ReconRequest req) throws Exception {
         long start = System.currentTimeMillis();
         Files.createDirectories(outputDir);
@@ -87,12 +86,13 @@ public class ReconciliationEngine {
             validateQuerySchema(req);
         }
 
-        String finalSourceSql = injectPolicyInClause(req.sourceSqlTemplate(), POLICY_COL, policies);
-        String finalTargetSql = injectPolicyInClause(req.targetSqlTemplate(), POLICY_COL, policies);
+        String primaryKeyCol = req.primaryKeyCols().get(0);
+        String finalSourceSql = injectPolicyInClause(req.sourceSqlTemplate(), primaryKeyCol, policies);
+        String finalTargetSql = injectPolicyInClause(req.targetSqlTemplate(), primaryKeyCol, policies);
 
         Path outputExcel = resolveOutputFilePath(outputDir, req.excelFileName(), req.fileOverride());
-        System.out.printf("Starting Recon [%s] (%s vs %s) for %d policies...%n",
-                req.excelFileName(), req.sourceDbAlias(), req.targetDbAlias(), policies.size());
+        System.out.printf("Starting Recon [%s] (%s vs %s) | PK: %s | Input IDs: %d...%n",
+                req.excelFileName(), req.sourceDbAlias(), req.targetDbAlias(), primaryKeyCol, policies.size());
 
         ExecutorService executor = Executors.newFixedThreadPool(2);
         try {
@@ -113,7 +113,7 @@ public class ReconciliationEngine {
             if (req.sendEmail()) {
                 List<String> recipients = !req.emailRecipients().isEmpty()
                         ? req.emailRecipients()
-                        : Arrays.stream(connManager.getProperties().getProperty("mail.recipients", "").split(","))
+                        : Arrays.stream(connManager.getConfig("mail.recipients", "").split(","))
                         .map(String::trim)
                         .filter(s -> !s.isEmpty())
                         .toList();
@@ -123,6 +123,7 @@ public class ReconciliationEngine {
                         Reconciliation completed for %s (%s vs %s).
 
                         Status: %s
+                        Primary Key: %s
                         Source Total Rows: %d
                         Target Total Rows: %d
                         Matched Rows: %d
@@ -132,12 +133,12 @@ public class ReconciliationEngine {
                         Duration: %.2f seconds
                         """,
                         req.excelFileName(), req.sourceDbAlias(), req.targetDbAlias(),
-                        stats.status(), stats.srcTotal(), stats.tgtTotal(), stats.matched(),
+                        stats.status(), String.join(", ", req.primaryKeyCols()),
+                        stats.srcTotal(), stats.tgtTotal(), stats.matched(),
                         stats.mismatched(), req.sourceDbAlias(), stats.srcExtra(),
                         req.targetDbAlias(), stats.tgtExtra(), elapsedSec);
 
-                ReconEmailSender.sendReconReport(
-                        connManager.getProperties(), recipients, subject, body, outputExcel);
+                ReconEmailSender.sendReconReport(connManager, recipients, subject, body, outputExcel);
             }
 
             return outputExcel;
@@ -147,8 +148,8 @@ public class ReconciliationEngine {
     }
 
     private void validateQuerySchema(ReconRequest req) {
-        String testSrcSql = "SELECT * FROM (" + req.sourceSqlTemplate().replace(":POLICY_LIST", "1=0") + ") WHERE 1=0";
-        String testTgtSql = "SELECT * FROM (" + req.targetSqlTemplate().replace(":POLICY_LIST", "1=0") + ") WHERE 1=0";
+        String testSrcSql = "SELECT * FROM (" + replacePlaceholdersForValidation(req.sourceSqlTemplate()) + ") WHERE 1=0";
+        String testTgtSql = "SELECT * FROM (" + replacePlaceholdersForValidation(req.targetSqlTemplate()) + ") WHERE 1=0";
 
         try (Connection sConn = connManager.getConnection(req.sourceDbAlias());
              Statement sStmt = sConn.createStatement();
@@ -156,22 +157,39 @@ public class ReconciliationEngine {
              Connection tConn = connManager.getConnection(req.targetDbAlias());
              Statement tStmt = tConn.createStatement();
              ResultSet tRs = tStmt.executeQuery(testTgtSql)) {
-            // Schema & syntax valid
         } catch (SQLException e) {
             throw new RuntimeException("Pre-flight SQL validation failed for [" + req.excelFileName() + "]: " + e.getMessage(), e);
         }
     }
 
-    private List<String> readPoliciesFromFile() throws Exception {
-        return Files.readAllLines(policyFile, StandardCharsets.UTF_8).stream()
-                .map(String::trim)
-                .filter(line -> !line.isEmpty() && !line.startsWith("#"))
-                .distinct()
-                .toList();
+    private static String replacePlaceholdersForValidation(String sql) {
+        String step1 = sql.replaceAll("(?i)[A-Za-z0-9_.]+\\s*(?:=\\s*\\?|IN\\s*\\(\\s*\\?\\s*\\))", "1=0");
+        return step1.replaceAll(":[A-Za-z0-9_.]*POLICY_LIST", "1=0");
     }
 
-    private static String injectPolicyInClause(String sqlTemplate, String colName, List<String> policies) {
-        if (!sqlTemplate.contains(":POLICY_LIST")) return sqlTemplate;
+    private static String injectPolicyInClause(String sqlTemplate, String defaultColName, List<String> policies) {
+        String result = sqlTemplate;
+
+        Pattern eqOrInPattern = Pattern.compile("(?i)([A-Za-z0-9_.]+)\\s*(?:=\\s*\\?|IN\\s*\\(\\s*\\?\\s*\\))");
+        Matcher eqMatcher = eqOrInPattern.matcher(result);
+        result = eqMatcher.replaceAll(match -> {
+            String targetCol = match.group(1);
+            String inClause = buildChunkedInClause(targetCol, policies);
+            return Matcher.quoteReplacement("(" + inClause + ")");
+        });
+
+        Pattern listPattern = Pattern.compile(":([A-Za-z0-9_]+\\.)?POLICY_LIST");
+        Matcher listMatcher = listPattern.matcher(result);
+        result = listMatcher.replaceAll(match -> {
+            String aliasPrefix = match.group(1) != null ? match.group(1) : "";
+            String inClause = buildChunkedInClause(aliasPrefix + defaultColName, policies);
+            return Matcher.quoteReplacement("(" + inClause + ")");
+        });
+
+        return result;
+    }
+
+    private static String buildChunkedInClause(String colName, List<String> policies) {
         List<String> chunks = new ArrayList<>();
         for (int i = 0; i < policies.size(); i += IN_CLAUSE_CHUNK_SIZE) {
             List<String> sub = policies.subList(i, Math.min(i + IN_CLAUSE_CHUNK_SIZE, policies.size()));
@@ -180,7 +198,15 @@ public class ReconciliationEngine {
                     .collect(Collectors.joining(","));
             chunks.add(colName + " IN (" + inVals + ")");
         }
-        return sqlTemplate.replace(":POLICY_LIST", String.join(" OR ", chunks));
+        return String.join(" OR ", chunks);
+    }
+
+    private List<String> readPoliciesFromFile() throws Exception {
+        return Files.readAllLines(policyFile, StandardCharsets.UTF_8).stream()
+                .map(String::trim)
+                .filter(line -> !line.isEmpty() && !line.startsWith("#"))
+                .distinct()
+                .toList();
     }
 
     private static Path resolveOutputFilePath(Path dir, String baseName, boolean fileOverride) {
@@ -194,55 +220,49 @@ public class ReconciliationEngine {
             counter++;
         }
     }
-
     private record CompositeKey(List<String> keyValues) {}
     private record QueryResult(List<String> columns, Map<CompositeKey, List<Object[]>> rowsByKey, long totalRowCount) {}
     private record ReconStats(String status, long srcTotal, long tgtTotal, long matched, long mismatched, long srcExtra, long tgtExtra) {}
-
     private QueryResult fetchData(String dbAlias, String sql, List<String> pkCols) {
         Map<CompositeKey, List<Object[]>> groupedRows = new LinkedHashMap<>(16384);
         List<String> columns = new ArrayList<>();
         long totalRows = 0;
-
         try (Connection conn = connManager.getConnection(dbAlias);
              Statement stmt = conn.createStatement(ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY)) {
-
             stmt.setFetchSize(JDBC_FETCH_SIZE);
             try (ResultSet rs = stmt.executeQuery(sql)) {
                 ResultSetMetaData meta = rs.getMetaData();
                 int colCount = meta.getColumnCount();
                 Map<String, Integer> colIndexMap = new HashMap<>();
-
                 for (int i = 1; i <= colCount; i++) {
                     String label = meta.getColumnLabel(i).toUpperCase(Locale.ROOT);
                     columns.add(label);
                     colIndexMap.put(label, i - 1);
                 }
-
                 int[] pkIndices = new int[pkCols.size()];
                 for (int i = 0; i < pkCols.size(); i++) {
                     Integer idx = colIndexMap.get(pkCols.get(i));
-                    if (idx == null) throw new IllegalArgumentException(dbAlias + " query missing PK: " + pkCols.get(i));
+                    if (idx == null) {
+                        throw new IllegalArgumentException(dbAlias + " query SELECT is missing PK column: " + pkCols.get(i));
+                    }
                     pkIndices[i] = idx;
                 }
-
                 while (rs.next()) {
                     totalRows++;
                     Object[] row = new Object[colCount];
                     for (int i = 0; i < colCount; i++) {
                         row[i] = normalizeValue(rs.getObject(i + 1));
                     }
-                    List<String> keyVals = new ArrayList<>(pkIndices.length);
+                    List keyVals = new ArrayList<>(pkIndices.length);
                     for (int idx : pkIndices) keyVals.add(String.valueOf(row[idx]));
                     groupedRows.computeIfAbsent(new CompositeKey(keyVals), k -> new ArrayList<>(1)).add(row);
                 }
             }
         } catch (SQLException e) {
-            throw new RuntimeException("Error executing query on DB [" + dbAlias + "]", e);
+            throw new RuntimeException("Error executing query on DB [" + dbAlias + "]: " + e.getMessage(), e);
         }
         return new QueryResult(columns, groupedRows, totalRows);
     }
-
     private static Object normalizeValue(Object val) {
         if (val == null) return "";
         if (val instanceof BigDecimal bd) return bd.stripTrailingZeros();
@@ -253,7 +273,6 @@ public class ReconciliationEngine {
         if (val instanceof java.sql.Date dt) return dt.toLocalDate();
         return val.toString().trim();
     }
-
     private static boolean areValuesEqual(Object o1, Object o2) {
         if (Objects.equals(o1, o2)) return true;
         if (o1 instanceof BigDecimal b1 && o2 instanceof BigDecimal b2) {
@@ -263,7 +282,6 @@ public class ReconciliationEngine {
         if (o1 instanceof LocalDateTime dt1 && o2 instanceof LocalDate d2) return dt1.toLocalDate().equals(d2);
         return String.valueOf(o1).equals(String.valueOf(o2));
     }
-
     private static class LazyDiffSheetWriter {
         private final SXSSFWorkbook workbook;
         private final ReconRequest req;
@@ -272,15 +290,12 @@ public class ReconciliationEngine {
         private SXSSFSheet currentSheet;
         private int sheetIndex = 1;
         private int currentRowNum = 0;
-
         LazyDiffSheetWriter(SXSSFWorkbook workbook, ReconRequest req, List<String> compareCols, CellStyle headerStyle) {
             this.workbook = workbook;
             this.req = req;
             this.compareCols = compareCols;
             this.headerStyle = headerStyle;
-            // Lazy creation: Sheet1 is only created when the first mismatch/extra occurs
         }
-
         private void createNextSheet() {
             this.currentSheet = workbook.createSheet("Sheet" + sheetIndex);
             this.currentRowNum = 0;
@@ -292,55 +307,42 @@ public class ReconciliationEngine {
                 createCell(header, c++, col + " (" + req.sourceDbAlias() + ")", headerStyle);
                 createCell(header, c++, col + " (" + req.targetDbAlias() + ")", headerStyle);
             }
-            if (ENABLE_EXCEL_AUTO_FILTER) {
-                currentSheet.setAutoFilter(new CellRangeAddress(0, 0, 0, c - 1));
-            }
+            currentSheet.setAutoFilter(new CellRangeAddress(0, 0, 0, c - 1));
             sheetIndex++;
         }
-
         Row nextRow() {
             if (currentSheet == null || currentRowNum > MAX_ROWS_PER_DIFF_SHEET) {
                 createNextSheet();
             }
             return currentSheet.createRow(currentRowNum++);
         }
-
         int getSheetsCreated() {
             return sheetIndex - 1;
         }
     }
-
     private ReconStats generateExcel(ReconRequest req, QueryResult src, QueryResult tgt, Path outputPath) throws Exception {
         try (SXSSFWorkbook workbook = new SXSSFWorkbook(100)) {
             workbook.setCompressTempFiles(true);
-
             CellStyle headerStyle = createCellStyle(workbook, IndexedColors.DARK_BLUE, IndexedColors.WHITE, true);
             CellStyle srcDiffStyle = createCellStyle(workbook, IndexedColors.ROSE, IndexedColors.BLACK, false);
             CellStyle tgtDiffStyle = createCellStyle(workbook, IndexedColors.LIGHT_YELLOW, IndexedColors.BLACK, false);
             CellStyle missingStyle = createCellStyle(workbook, IndexedColors.GREY_25_PERCENT, IndexedColors.BLACK, false);
-
             SXSSFSheet summarySheet = workbook.createSheet("Summary");
-
             Set<String> pkSet = new HashSet<>(req.primaryKeyCols());
             List<String> compareCols = src.columns().stream()
                     .filter(col -> !pkSet.contains(col) && !req.excludedCols().contains(col) && !req.blockedCols().contains(col))
                     .toList();
-
             Map<String, Integer> srcColIdx = buildColIndexMap(src.columns());
             Map<String, Integer> tgtColIdx = buildColIndexMap(tgt.columns());
             Map<String, Long> columnMismatchCounts = new LinkedHashMap<>();
             for (String col : compareCols) columnMismatchCounts.put(col, 0L);
-
             LazyDiffSheetWriter diffWriter = new LazyDiffSheetWriter(workbook, req, compareCols, headerStyle);
-
             long matched = 0, mismatched = 0, srcExtra = 0, tgtExtra = 0;
             Set<CompositeKey> allKeys = new LinkedHashSet<>(src.rowsByKey().keySet());
             allKeys.addAll(tgt.rowsByKey().keySet());
-
             for (CompositeKey key : allKeys) {
                 List<Object[]> unmatchedSrc = new ArrayList<>(src.rowsByKey().getOrDefault(key, List.of()));
                 List<Object[]> unmatchedTgt = new ArrayList<>(tgt.rowsByKey().getOrDefault(key, List.of()));
-
                 Iterator<Object[]> sIter = unmatchedSrc.iterator();
                 while (sIter.hasNext()) {
                     Object[] sRow = sIter.next();
@@ -354,7 +356,6 @@ public class ReconciliationEngine {
                         }
                     }
                 }
-
                 int pairCount = Math.min(unmatchedSrc.size(), unmatchedTgt.size());
                 for (int i = 0; i < pairCount; i++) {
                     mismatched++;
@@ -372,20 +373,16 @@ public class ReconciliationEngine {
                             null, unmatchedTgt.get(i), compareCols, srcColIdx, tgtColIdx, missingStyle);
                 }
             }
-
             writeSummary(summarySheet, headerStyle, req, src.totalRowCount(), tgt.totalRowCount(),
                     matched, mismatched, srcExtra, tgtExtra, diffWriter.getSheetsCreated(), columnMismatchCounts);
-
             try (FileOutputStream out = new FileOutputStream(outputPath.toFile())) {
                 workbook.write(out);
             }
             workbook.dispose();
-
             String status = (mismatched == 0 && srcExtra == 0 && tgtExtra == 0) ? "PASS" : "FAIL";
             return new ReconStats(status, src.totalRowCount(), tgt.totalRowCount(), matched, mismatched, srcExtra, tgtExtra);
         }
     }
-
     private static boolean isExactMatch(Object[] sRow, Object[] tRow, List<String> cols,
                                         Map<String, Integer> sIdx, Map<String, Integer> tIdx) {
         for (String col : cols) {
@@ -396,7 +393,6 @@ public class ReconciliationEngine {
         }
         return true;
     }
-
     private static void writeMismatchRow(Row row, CompositeKey key, Object[] sRow, Object[] tRow,
                                          List<String> cols, Map<String, Integer> sIdx,
                                          Map<String, Integer> tIdx, CellStyle sStyle, CellStyle tStyle,
@@ -404,7 +400,6 @@ public class ReconciliationEngine {
         int c = 0;
         for (String pkVal : key.keyValues()) createCell(row, c++, pkVal, null);
         createCell(row, c++, "VALUE_MISMATCH", null);
-
         for (String col : cols) {
             Object v1 = sRow[sIdx.get(col)];
             Integer idx2 = tIdx.get(col);
@@ -417,14 +412,12 @@ public class ReconciliationEngine {
             createCell(row, c++, String.valueOf(v2), diff ? tStyle : null);
         }
     }
-
     private static void writeExtraRow(Row row, CompositeKey key, String status,
                                       Object[] sRow, Object[] tRow, List<String> cols,
                                       Map<String, Integer> sIdx, Map<String, Integer> tIdx, CellStyle style) {
         int c = 0;
         for (String pkVal : key.keyValues()) createCell(row, c++, pkVal, style);
         createCell(row, c++, status, style);
-
         for (String col : cols) {
             String v1 = (sRow != null) ? String.valueOf(sRow[sIdx.get(col)]) : "";
             Integer idx2 = tIdx.get(col);
@@ -433,7 +426,6 @@ public class ReconciliationEngine {
             createCell(row, c++, v2, style);
         }
     }
-
     private static void writeSummary(SXSSFSheet sheet, CellStyle headerStyle, ReconRequest req,
                                      long srcTotal, long tgtTotal, long matched,
                                      long mismatched, long srcExtra, long tgtExtra,
@@ -455,7 +447,6 @@ public class ReconciliationEngine {
                 {"Extra in " + req.targetDbAlias(), tgtExtra},
                 {"Difference Sheets Created", diffSheets}
         };
-
         int r = 0;
         for (; r < rows.length; r++) {
             Row row = sheet.createRow(r);
@@ -471,30 +462,25 @@ public class ReconciliationEngine {
                 val.setCellValue(String.valueOf(rows[r][1]));
             }
         }
-
         if (ENABLE_COLUMN_BREAKDOWN && !columnMismatchCounts.isEmpty()) {
             r += 2;
             Row breakdownHeader = sheet.createRow(r++);
             createCell(breakdownHeader, 0, "Column Name", headerStyle);
             createCell(breakdownHeader, 1, "Mismatch Count", headerStyle);
-
             for (Map.Entry<String, Long> entry : columnMismatchCounts.entrySet()) {
                 Row row = sheet.createRow(r++);
                 createCell(row, 0, entry.getKey(), null);
                 row.createCell(1).setCellValue(entry.getValue());
             }
         }
-
         sheet.setColumnWidth(0, 12500);
         sheet.setColumnWidth(1, 9000);
     }
-
     private static Map<String, Integer> buildColIndexMap(List<String> cols) {
         Map<String, Integer> map = new HashMap<>();
         for (int i = 0; i < cols.size(); i++) map.put(cols.get(i), i);
         return map;
     }
-
     private static CellStyle createCellStyle(Workbook wb, IndexedColors bg, IndexedColors fg, boolean bold) {
         CellStyle style = wb.createCellStyle();
         style.setFillForegroundColor(bg.getIndex());
@@ -509,7 +495,6 @@ public class ReconciliationEngine {
         style.setFont(font);
         return style;
     }
-
     private static void createCell(Row row, int colIndex, String value, CellStyle style) {
         Cell cell = row.createCell(colIndex);
         cell.setCellValue(value != null ? value : "");

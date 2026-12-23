@@ -5,29 +5,28 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public record ReconRequest(
-        String sourceDbAlias,          // e.g., "udrdalpha"
-        String targetDbAlias,          // e.g., "nfbeta"
-        String excelFileName,          // e.g., "PolicyMaster_Header_Recon" (without .xlsx)
-        boolean fileOverride,          // true = overwrite, false = _1, _2, _3
-        List<String> primaryKeyCols,   // Must start with "POLICY_NUMBER"
-        Set<String> excludedCols,      // Permanently ignored columns
-        Set<String> blockedCols,       // Pending Snowflake migration columns
-        String sourceSqlTemplate,      // Contains (:POLICY_LIST) placeholder
-        String targetSqlTemplate,      // Contains (:POLICY_LIST) placeholder
-        boolean sendEmail,             // Toggle email notification
-        List<String> emailRecipients   // Optional: falls back to mail.recipients in db.properties
+        String sourceDbAlias,
+        String targetDbAlias,
+        String excelFileName,
+        boolean fileOverride,
+        List<String> primaryKeyCols,
+        Set<String> excludedCols,
+        Set<String> blockedCols,
+        String sourceSqlTemplate,
+        String targetSqlTemplate,
+        boolean sendEmail,
+        List<String> emailRecipients
 ) {
     public ReconRequest {
-        primaryKeyCols = primaryKeyCols.stream().map(String::toUpperCase).toList();
-        if (primaryKeyCols.isEmpty() || !primaryKeyCols.get(0).equals("POLICY_NUMBER")) {
-            throw new IllegalArgumentException("First PK column must be POLICY_NUMBER");
+        if (primaryKeyCols == null || primaryKeyCols.isEmpty()) {
+            throw new IllegalArgumentException("At least one primary key column must be provided");
         }
+        primaryKeyCols = primaryKeyCols.stream().map(String::toUpperCase).toList();
         excludedCols = normalize(excludedCols);
         blockedCols = normalize(blockedCols);
         emailRecipients = emailRecipients == null ? List.of() : List.copyOf(emailRecipients);
     }
 
-    // Convenience constructor 1: Uses mail.recipients from db.properties automatically
     public ReconRequest(
             String sourceDbAlias, String targetDbAlias, String excelFileName, boolean fileOverride,
             List<String> primaryKeyCols, Set<String> excludedCols, Set<String> blockedCols,
@@ -38,7 +37,6 @@ public record ReconRequest(
                 sourceSqlTemplate, targetSqlTemplate, sendEmail, List.of());
     }
 
-    // Convenience constructor 2: No excluded/blocked columns AND uses mail.recipients from db.properties
     public ReconRequest(
             String sourceDbAlias, String targetDbAlias, String excelFileName, boolean fileOverride,
             List<String> primaryKeyCols, String sourceSqlTemplate, String targetSqlTemplate, boolean sendEmail
